@@ -1,5 +1,5 @@
-// swift-tools-version: 6.3
-// The swift-tools-version declares the minimum version of Swift required to build this package.
+// swift-tools-version: 6.2
+// Personal privacy build: use the existing compiler; tests establish compatibility.
 
 import PackageDescription
 
@@ -28,28 +28,24 @@ let package = Package(
                 .brew(["libusb"])
             ]
         ),
-        .target(
-            name: "CIOKitUSB",
-            publicHeadersPath: "include",
-            linkerSettings: [
-                .linkedFramework("IOKit"),
-                .linkedFramework("CoreFoundation"),
-            ]
-        ),
-        // Targets are the basic building blocks of a package, defining a module or a test suite.
-        // Targets can depend on other targets in this package and products from dependencies.
+        // Historical raw USB/IOSurface probes are retained only as upstream
+        // reference source. They are deliberately not compiled into this app.
         .executableTarget(
             name: "QuadMonitor",
-            dependencies: ["CLibUSB", "CIOKitUSB", "VerifiedDisplayCore"],
+            dependencies: ["VerifiedDisplayCore", "VerifiedUSB"],
+            exclude: [
+                "App/DriverConfiguration.swift", "App/DriverOrchestrator.swift",
+                "App/PermissionAdvisor.swift", "Display/DisplayManager.swift",
+                "Power", "Protocol", "Transport", "Utilities", "Video"
+            ],
             resources: [.process("Resources")],
-            linkerSettings: [
-                .linkedFramework("IOUSBHost"),
-                .linkedFramework("Foundation"),
-            ]
+            linkerSettings: [.linkedFramework("Foundation")]
         ),
         .testTarget(
             name: "QuadMonitorTests",
-            dependencies: ["QuadMonitor"]
+            dependencies: ["QuadMonitor"],
+            // These four upstream tests exercise the excluded legacy CLI.
+            exclude: ["QuadMonitorTests.swift"]
         ),
     ],
     swiftLanguageModes: [.v6]

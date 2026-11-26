@@ -1,4 +1,5 @@
 import XCTest
+import VerifiedUSB
 @testable import QuadMonitor
 
 final class DesktopAppConfigurationTests: XCTestCase {
@@ -7,11 +8,13 @@ final class DesktopAppConfigurationTests: XCTestCase {
     }
     func testInstalledAppResolvesNativeHelpersAndWritesOutsideBundle() throws {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        // Model the existing Application Support parent required by private leaf creation.
+        try NativeFiles.ensurePrivateDirectory(root)
         defer { try? FileManager.default.removeItem(at:root) }
         var c=try DesktopAppConfiguration.parse(["app"],defaults:defaults(root))
         XCTAssertEqual(c.coordinator.path,"/Volumes/Other Disk/Quad Monitor.app/Contents/Helpers/VerifiedSession")
-        XCTAssertEqual(c.controlDirectory,root.appendingPathComponent("Quad Monitor/control"))
-        XCTAssertEqual(c.logsDirectory,root.appendingPathComponent("Quad Monitor/runs"))
+        XCTAssertEqual(c.controlDirectory,root.appendingPathComponent("Quad Monitor Local/control"))
+        XCTAssertEqual(c.logsDirectory,root.appendingPathComponent("Quad Monitor Local/runs"))
         XCTAssertEqual(c.fps,60);XCTAssertFalse(c.startImmediately)
         XCTAssertFalse(c.workerArguments().contains(where:{$0.contains(".py")}))
         c.fps=30;try c.savePreferences()
@@ -38,6 +41,8 @@ final class DesktopAppConfigurationTests: XCTestCase {
     }
     func testPerformancePreferencesPersistAndCLIFrameRateWins() throws {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        // Model the existing Application Support parent required by private leaf creation.
+        try NativeFiles.ensurePrivateDirectory(root)
         defer { try? FileManager.default.removeItem(at:root) }
         var c=try DesktopAppConfiguration.parse(["app"],defaults:defaults(root))
         c.fps=60;c.selectedPanels=["left","top"];c.performance.workers=8

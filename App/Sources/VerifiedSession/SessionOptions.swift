@@ -20,7 +20,7 @@ struct SessionOptions {
         resources=contents.appendingPathComponent("Resources")
         host=executable.deletingLastPathComponent().appendingPathComponent("VerifiedDesktopHost")
         capture=executable.deletingLastPathComponent().appendingPathComponent("VerifiedCapture")
-        control=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Quad Monitor/control")
+        control=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Quad Monitor Local/control")
         mapping=resources.appendingPathComponent("panel-layout.json")
         var values=[String:String](),flags=Set<String>();var i=0
         let switches: Set<String>=["--run","--send","--continuous","--demo","--takeover-vendor","--device-presence","--runtime-check"]
@@ -75,6 +75,6 @@ struct SessionOptions {
     }
     func selectedMapping() throws -> [PanelMapping] {
         struct Document: Decodable { var panels: [PanelMapping] }
-        return try PanelMapping.select(JSONDecoder().decode(Document.self,from:Data(contentsOf:mapping)).panels,roles:roles)
+        return try PanelMapping.select(JSONDecoder().decode(Document.self,from:NativeFiles.readData(mapping,maxBytes:65536)).panels,roles:roles)
     }
 }

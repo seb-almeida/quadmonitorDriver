@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import CoreGraphics
+import VerifiedUSB
 
 @MainActor
 final class DesktopApp: NSObject, NSApplicationDelegate {
@@ -18,7 +19,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
     private var output: FileHandle?
     private var lastLog: URL?
     private var runDirectory: URL?
-    private var stopPath: String?
+
     private var stopping=false
     private var quitting=false
     private var recovery=DesktopRecovery()
@@ -196,10 +197,10 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
             guard fm.isExecutableFile(atPath:config.coordinator.path) else {
                 throw CocoaError(.fileNoSuchFile)
             }
-            try fm.createDirectory(at:config.controlDirectory,withIntermediateDirectories:true)
+            try NativeFiles.ensurePrivateDirectory(config.dataRoot)
+            try NativeFiles.ensurePrivateDirectory(config.controlDirectory)
             let log=config.controlDirectory.appendingPathComponent("app-\(UUID().uuidString).log")
-            fm.createFile(atPath:log.path,contents:nil)
-            let handle=try FileHandle(forWritingTo:log)
+            let handle=try NativeFiles.privateLog(log)
             let child=Process();child.executableURL=config.coordinator
             child.arguments=config.workerArguments(ownerPID:ProcessInfo.processInfo.processIdentifier)
             child.currentDirectoryURL=config.resources
@@ -207,7 +208,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
             child.standardInput=FileHandle.nullDevice
             try child.run()
             recovery.sessionStarted();disconnected=false
-            output=handle;lastLog=log;runDirectory=nil;process=child;stopping=false;stopPath=nil
+            output=handle;lastLog=log;runDirectory=nil;process=child;stopping=false
             recordRecovery("session_started",["coordinator_pid":Int(child.processIdentifier),"fps":config.fps])
             panelStats=nil
             message = .init(.starting,config.selectedPanels.count)
@@ -224,10 +225,9 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
     private func requestSessionStop() {
         guard let process,process.isRunning,!stopping else { return }
         stopping=true;message = .init(.stopping)
-        if let stopPath {
-            do { try Data().write(to:URL(fileURLWithPath:stopPath),options:.atomic) }
-            catch { message = .init(.stopFailed,error.localizedDescription);process.terminate() }
-        } else { process.terminate() }
+        // SIGTERM reaches the coordinator's StopSignal and coordinated cleanup.
+        // Never write to a filesystem destination supplied by status JSON.
+        process.terminate()
         refresh()
     }
 
@@ -240,11 +240,17 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
     @objc private func toggleDockPin() { config.pinDock=dockButton.state == .on;saveSettings();refresh() }
     @objc private func changeRate(_ sender: NSMenuItem) { config.fps=sender.tag;saveSettings();refresh() }
     @objc private func openLogs() {
-        if let runDirectory { NSWorkspace.shared.open(runDirectory) }
+        if let runDirectory,
+           let safe=DesktopAppConfiguration.validatedLogsDirectory(runDirectory.path,in:config.logsDirectory) {
+            NSWorkspace.shared.open(safe)
+        }
         else if let lastLog { NSWorkspace.shared.activateFileViewerSelecting([lastLog]) }
         else {
-            try? FileManager.default.createDirectory(at:config.logsDirectory,withIntermediateDirectories:true)
-            NSWorkspace.shared.open(config.logsDirectory)
+            do {
+                try NativeFiles.ensurePrivateDirectory(config.dataRoot)
+                try NativeFiles.ensurePrivateDirectory(config.logsDirectory)
+                NSWorkspace.shared.open(config.logsDirectory)
+            } catch { message = .init(.saveFailed,error.localizedDescription) }
         }
     }
     @objc private func quit() { NSApp.terminate(nil) }
@@ -266,13 +272,16 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
 
     private func recordRecovery(_ event: String, _ values: [String:Any] = [:]) {
         let directory=config.controlDirectory
-        try? FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        do {
+            try NativeFiles.ensurePrivateDirectory(config.dataRoot)
+            try NativeFiles.ensurePrivateDirectory(directory)
+        } catch { return }
         let path=directory.appendingPathComponent("recovery-\(ProcessInfo.processInfo.processIdentifier).jsonl")
-        if !FileManager.default.fileExists(atPath:path.path) { FileManager.default.createFile(atPath:path.path,contents:nil) }
+
         var row=values;row["event"]=event;row["unix"]=Date().timeIntervalSince1970
         row["requested"]=recovery.requested;row["waiting"]=recovery.waiting;row["sleeping"]=recovery.sleeping
         if let data=try? JSONSerialization.data(withJSONObject:row,options:.sortedKeys),
-           let handle=try? FileHandle(forWritingTo:path) {
+           let handle=try? NativeFiles.privateLog(path) {
             defer { try? handle.close() }
             _=try? handle.seekToEnd();try? handle.write(contentsOf:data+Data([10]))
         }
@@ -313,11 +322,12 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
         let running=process?.isRunning == true
         if let process {
             let statusURL=config.controlDirectory.appendingPathComponent("status.json")
-            if let data=try? Data(contentsOf:statusURL),
+            if let data=try? NativeFiles.readData(statusURL,maxBytes:1048576),
                let row=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
                let pid=row["pid"] as? Int,pid==Int(process.processIdentifier) {
-                if let directory=row["directory"] as? String { runDirectory=URL(fileURLWithPath:directory) }
-                stopPath=row["stop_file"] as? String
+                runDirectory=(row["directory"] as? String).flatMap {
+                    DesktopAppConfiguration.validatedLogsDirectory($0,in:config.logsDirectory)
+                }
                 if row["termination_reason"] as? String == "usb_disconnected" { disconnected=true }
                 if !stopping {
                     switch row["state"] as? String {
@@ -334,7 +344,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
                 let code=process.terminationStatus
                 recovery.sessionEnded(disconnected:disconnected)
                 recordRecovery("session_ended",["exit_code":Int(code),"disconnected":disconnected])
-                self.process=nil;try? output?.close();output=nil;stopPath=nil;stopping=false
+                self.process=nil;try? output?.close();output=nil;stopping=false
                 message=code==0 ? .init(.stopped) : .init(.runFailed,Int(code))
                 if quitting { NSApp.reply(toApplicationShouldTerminate:true) }
             }

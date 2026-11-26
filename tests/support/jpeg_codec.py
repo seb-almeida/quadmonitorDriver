@@ -98,7 +98,9 @@ def decode_block(br,dcT,acT,pred):
     while k<64:
         rs=br.huff(acT); r=rs>>4; s=rs&0xF
         if s==0:
-            if r==15: k+=16; continue
+            if r==15:
+                if 64-k<16: raise ValueError("ZRL run exceeds block")
+                k+=16; continue
             break
         k+=r
         if k>=64: raise ValueError("AC run exceeds block")

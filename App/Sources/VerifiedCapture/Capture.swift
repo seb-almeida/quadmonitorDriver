@@ -47,8 +47,10 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(image) else { return }
         let stride = CVPixelBufferGetBytesPerRow(image)
+        guard let byteCount = CapturePolicy.pixelByteCount(stride: stride, height: 1200,
+                rowBytes: 1920 * 4, dataSize: CVPixelBufferGetDataSize(image)) else { return }
         let beforeCopy = ProcessInfo.processInfo.systemUptime
-        let data = Data(bytes: base, count: stride * 1200)
+        let data = Data(bytes: base, count: byteCount)
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         count += 1; copySeconds += now-beforeCopy
@@ -68,9 +70,16 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
         signal(SIGPIPE,SIG_IGN)
         var args = Array(CommandLine.arguments.dropFirst())
         var native: NativeCaptureConfiguration?
-        if args.count==2,args[0]=="--native-config" {
-            native=try JSONDecoder().decode(NativeCaptureConfiguration.self,from:Data(contentsOf:URL(fileURLWithPath:args[1])))
-            args=native!.arguments
+        // Only discovery/preflight can run without the owning native session.
+        if args != ["--preflight"] && args != ["--list"] {
+            guard args.count==2,args[0]=="--native-config" else { throw CaptureError.arguments }
+            let decoded=try JSONDecoder().decode(NativeCaptureConfiguration.self,
+                from:NativeFiles.readData(URL(fileURLWithPath:args[1])))
+            guard CapturePolicy.validOwner(ownerPID:decoded.ownerPID,parentPID:getppid()),
+                  decoded.displayID>0,decoded.performance.isValid,
+                  (1...60).contains(decoded.fps),(0...3600).contains(decoded.seconds)
+            else { throw CaptureError.arguments }
+            native=decoded;args=decoded.arguments
         }
         let nativeConfiguration=native
         let holdExit = args.last == "--hold-exit"
@@ -124,6 +133,14 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
               seconds > 0 || stopFile != nil else { throw CaptureError.arguments }
         let sessionStopFile = stopFile
         guard let display = content.displays.first(where: { $0.displayID == UInt32(id) }) else { throw CaptureError.displayMissing }
+        guard let nativeConfiguration,
+              CapturePolicy.validOwner(ownerPID:nativeConfiguration.ownerPID,parentPID:getppid()),
+              CapturePolicy.permits(requestedDisplayID:nativeConfiguration.displayID,displayID:display.displayID,
+                  vendorID:CGDisplayVendorNumber(display.displayID),productID:CGDisplayModelNumber(display.displayID),
+                  serialNumber:CGDisplaySerialNumber(display.displayID),
+                  isBuiltin:CGDisplayIsBuiltin(display.displayID) != 0,
+                  isMirrored:CGDisplayIsInMirrorSet(display.displayID) != 0)
+        else { throw CaptureError.rejected }
         let config = SCStreamConfiguration()
         config.width = 1920; config.height = 1200
         config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -141,12 +158,14 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
         let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []),
                               configuration: config, delegate: collector)
         try stream.addStreamOutput(collector, type: .screen, sampleHandlerQueue: DispatchQueue(label: "verified.capture"))
+        guard CapturePolicy.validOwner(ownerPID:nativeConfiguration.ownerPID,parentPID:getppid())
+        else { throw CaptureError.rejected }
         log(["event": "stream_start_requested", "display_id": id])
         try await stream.startCapture()
         log(["event": "stream_started", "display_id": id])
         do {
             try await Task.detached {
-                let output=try nativeConfiguration.map { try NativeFrameOutput($0) }
+                let output = try NativeFrameOutput(nativeConfiguration)
                 var encoder = try DeltaEncoder(width: 1920, height: 1200, options:performanceOptions)
                 let pipeline = performanceOptions.overlapPreparation ? FramePreparationPipeline() : nil
                 defer { pipeline?.discard() }
@@ -175,7 +194,7 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
                     incoming=current; windowStarted=now; totals.removeAll(keepingCapacity: true)
                 }
                 while seconds == 0 || ProcessInfo.processInfo.systemUptime - started < Double(seconds) {
-                    if let nativeConfiguration,nativeConfiguration.ownerPID != getppid() { break }
+                    if nativeConfiguration.ownerPID != getppid() { break }
                     if let sessionStopFile, FileManager.default.fileExists(atPath: sessionStopFile) { break }
                     let tick = ProcessInfo.processInfo.systemUptime
                     var prepared: PreparedFrame?
@@ -204,16 +223,8 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
                         if prepared == nil { add("unchanged_prepares", 1) }
                     }
                     if let frame = prepared {
-                        // Parent validates and transmits, then ACKs exact completion.
-                        // EOF/NACK aborts; stdout holds at most one immutable frame.
-                        var length = UInt32(frame.data.count).littleEndian
-                        var header = Data("RFR1".utf8)
-                        withUnsafeBytes(of: &length) { header.append(contentsOf: $0) }
+                        // Native output validates and transmits before exact completion.
                         let writeStarted = ProcessInfo.processInfo.systemUptime
-                        if output == nil {
-                            try FileHandle.standardOutput.write(contentsOf: header)
-                            try FileHandle.standardOutput.write(contentsOf: frame.data)
-                        }
                         let waitStarted = ProcessInfo.processInfo.systemUptime
                         add("pipe_write_seconds", waitStarted-writeStarted)
                         if let pipeline, performanceOptions.shouldOverlap(changedTiles:frame.tiles.count) {
@@ -228,8 +239,7 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
                         }
                         let accepted: Bool
                         do {
-                            if let output { accepted = try output.send(frame.data)==frame.data.count }
-                            else { accepted = try FileHandle.standardInput.read(upToCount:1)==Data([65]) }
+                            accepted = try output.send(frame.data)==frame.data.count
                         } catch {
                             pipeline?.acknowledge(frame,transferred:0,succeeded:false)
                             try? encoder.complete(frame,transferred:0,succeeded:false)
@@ -253,8 +263,7 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
                     } else if sent >= 2 && tick-lastOutput >= 1 {
                         // An unchanged desktop is healthy. This record is never
                         // transmitted to USB or ACKed and does not advance history.
-                        if let output { try output.recordIdle() }
-                        else { try FileHandle.standardOutput.write(contentsOf: Data([82,70,73,49,0,0,0,0])) }
+                        try output.recordIdle()
                         lastOutput=tick
                     }
                     let completedAt = ProcessInfo.processInfo.systemUptime
@@ -281,7 +290,7 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
                 }
                 report(true)
                 guard sent > 0 else { throw CaptureError.noFrames }
-                try output?.finish()
+                try output.finish()
                 log(["event": "finished", "acknowledged": sent])
             }.value
         } catch {
@@ -289,9 +298,7 @@ private final class LatestCapture: NSObject, SCStreamOutput, SCStreamDelegate, @
             throw error
         }
         try await stream.stopCapture()
-        if let nativeConfiguration {
-            try NativeFiles.touch(nativeConfiguration.directory.appendingPathComponent("capture_completed"))
-        }
+        try NativeFiles.touch(nativeConfiguration.directory.appendingPathComponent("capture_completed"))
         if holdExit {
             // Keep this process's ScreenCaptureKit connection alive until every
             // sibling has stopped. Early process exit interrupted a sibling on

@@ -1,4 +1,14 @@
-# Quad Monitor
+# Quad Monitor — personal privacy build
+
+> **Personal fork maintained under `seb-almeida`, not Westy.**
+> This branch builds `Quad Monitor Local.app` from reviewed source with a separate
+> bundle ID and state directory. Use [the local build guide](docs/privacy-build.md)
+> and read [the security audit](docs/security-audit.md). The upstream installer,
+> diagnostic commands, and development instructions below are retained for
+> reference; they are **not** the audited personal build pipeline.
+> No license grant is added by this fork; upstream licensing remains unresolved.
+
+## Upstream project description
 
 **Quad Monitor is an optimization project based on RacerUSB, improving display transfer performance and usability.** It was developed from analysis of RacerUSB's USB display behavior and protocol.
 

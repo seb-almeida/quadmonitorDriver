@@ -58,18 +58,19 @@ final class SessionEngine {
     }
     private func openLog(_ name: String) throws -> FileHandle {
         let path=directory.appendingPathComponent(name)
-        FileManager.default.createFile(atPath:path.path,contents:nil)
-        let file=try FileHandle(forWritingTo:path);files.append(file);return file
+        let file=try NativeFiles.privateLog(path);files.append(file);return file
     }
     func run() throws -> Int32 {
+        try NativeFiles.ensurePrivateDirectory(options.control.deletingLastPathComponent())
         let ownership=try SessionLock(options.control)
         return try withExtendedLifetime(ownership) {
             directory=options.runs.appendingPathComponent("native_"+ISO8601DateFormatter().string(from:Date()).replacingOccurrences(of:":",with:"-")+"_"+UUID().uuidString.prefix(8))
-            try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+            try NativeFiles.ensurePrivateDirectory(options.runs)
+            try NativeFiles.ensurePrivateDirectory(directory)
             log=try NativeEventLog(directory.appendingPathComponent("events.jsonl"))
             manifest=["engine":"native","started_at":ISO8601DateFormatter().string(from:Date()),"arguments":CommandLine.arguments,
                       "fps_requested":options.fps,"send":options.send,"visual_confirmation":"pending","result":"in_progress"]
-            try Data(contentsOf:options.mapping).write(to:directory.appendingPathComponent("panel-layout.json"))
+            try NativeFiles.writeData(NativeFiles.readData(options.mapping,maxBytes:65536),to:directory.appendingPathComponent("panel-layout.json"))
             try status("starting")
             let vendor=VendorOwnership();var failure: String?
             do {
@@ -129,13 +130,13 @@ final class SessionEngine {
         for row in mapping {
             if stopped { throw SessionCancelled() }
             let panel=directory.appendingPathComponent(row.role)
-            try FileManager.default.createDirectory(at:panel,withIntermediateDirectories:false)
+            try NativeFiles.ensurePrivateDirectory(panel)
             let config=NativeCaptureConfiguration(displayID:bound[row.role]!,usbPath:row.usbPath,deviceID:row.deviceID,
                 directory:panel,ownerPID:getpid(),fps:options.fps,seconds:options.seconds,send:options.send,
                 profile:FileManager.default.fileExists(atPath:options.control.appendingPathComponent("profile.capture").path),
                 performance:options.performance,stopFile:stopFile)
             let configPath=panel.appendingPathComponent("config.json")
-            try JSONEncoder().encode(config).write(to:configPath,options:.atomic)
+            try NativeFiles.writeData(JSONEncoder().encode(config),to:configPath)
             let child=Process(),pipe=Pipe();child.executableURL=options.capture
             child.arguments=["--native-config",configPath.path];child.standardInput=pipe
             child.standardOutput=FileHandle.nullDevice;child.standardError=try openLog(row.role+"/capture.stderr")

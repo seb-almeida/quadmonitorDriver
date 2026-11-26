@@ -64,9 +64,16 @@ func readReady(_ pipe: Pipe, child: Process, deadline: Double, stopped: ()->Bool
 final class SessionLock {
     private var fd: Int32 = -1
     init(_ directory: URL) throws {
-        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
-        fd=open(directory.appendingPathComponent("owner.lock").path,O_CREAT|O_RDWR|O_CLOEXEC,0o600)
+        try NativeFiles.ensurePrivateDirectory(directory)
+        fd=open(directory.appendingPathComponent("owner.lock").path,O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0o600)
         guard fd>=0 else { throw NativeError.invalid("cannot open session lock") }
+        var metadata=stat()
+        guard fstat(fd,&metadata)==0,
+              metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              metadata.st_uid == getuid(),metadata.st_nlink == 1,
+              fchmod(fd,0o600)==0 else {
+            close(fd);fd = -1;throw NativeError.invalid("unsafe session lock")
+        }
         if flock(fd,LOCK_EX|LOCK_NB) != 0 { close(fd);fd = -1;throw NativeError.invalid("a desktop session is already running") }
     }
     deinit { if fd>=0 { close(fd) } }

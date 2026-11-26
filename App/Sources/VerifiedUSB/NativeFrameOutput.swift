@@ -34,8 +34,9 @@ public final class NativeFrameOutput {
     private let started=ProcessInfo.processInfo.systemUptime
     private var lastPublish=0.0
     public init(_ config: NativeCaptureConfiguration) throws {
-        self.config=config;log=try NativeEventLog(config.directory.appendingPathComponent("events.jsonl"))
         guard config.ownerPID==getppid(),config.performance.isValid else { throw NativeError.invalid("invalid capture owner or performance options") }
+        try NativeFiles.ensurePrivateDirectory(config.directory)
+        self.config=config;log=try NativeEventLog(config.directory.appendingPathComponent("events.jsonl"))
         if config.send {
             usb=try NativeUSB(path:config.usbPath,deviceID:config.deviceID) { [log] in try? log.write($0) }
         }
@@ -54,7 +55,7 @@ public final class NativeFrameOutput {
                     "requested":data.count,"actual":actual,"status":"complete","tiles":tiles,
                     "validation_seconds":validated-start,"seconds":completed-validated])
             }
-            if frames==1 { try data.write(to:config.directory.appendingPathComponent("first_frame.bin")) }
+            // Captured pixels are transmitted only; never persisted to diagnostic files.
             if frames==2 { try NativeFiles.touch(config.directory.appendingPathComponent("stream_ready")) }
             try publish();return actual
         } catch {

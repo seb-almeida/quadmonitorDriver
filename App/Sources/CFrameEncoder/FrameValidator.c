@@ -135,7 +135,11 @@ static int entropy(const uint8_t *data,size_t size) {
             int ac=symbol(&r,&trees[table+1]);if(ac<0)return 0;
             unsigned run=(unsigned)ac>>4,bits=(unsigned)ac&15;
             if(!bits) {
-                if(run==15){k+=16;continue;}
+                if(run==15){
+                    /* ZRL occupies 16 coefficient slots; an exact finish at 64 is valid. */
+                    if(64-k<16)return 0;
+                    k+=16;continue;
+                }
                 break;
             }
             k+=run;
